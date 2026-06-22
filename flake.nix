@@ -10,17 +10,29 @@
 #
 #   packages.<system>.kani-bundle    — patched kani 0.67.0 binaries (cbmc etc.)
 #   packages.<system>.kani-toolchain — fenix nightly-2025-11-21 toolchain
-#   packages.<system>.cargo-kani     — cargo-kani orchestrator binary
 #
 # Consumers add this as a path input:
 #   kani-nix.url = "path:/home/jonas/workspace/kani-nix";
 # NOTE: replace with a git remote for CI or other machines.
 #
-# Then define (ON-DEMAND; heavy — not in default nix flake check):
+# Consumer pattern (ON-DEMAND; heavy — not in default nix flake check):
+#
+#   kani-nix.url = "path:/home/jonas/workspace/kani-nix";
+#
 #   checks.x86_64-linux.kani = kani-nix.lib.mkKaniCheck {
 #     inherit pkgs;
-#     src     = <trimmed source tree (pure crate only)>;
-#     package = "my-core-crate";
+#     src = pkgs.runCommand "my-core-src" {} ''
+#       mkdir -p $out/my-crate
+#       cp -r ${self}/my-crate $out/
+#       # minimal workspace Cargo.toml listing only this member:
+#       cat > $out/Cargo.toml <<'EOF'
+#       [workspace]
+#       members = ["my-crate"]
+#       resolver = "2"
+#       EOF
+#       cp ${self}/Cargo.lock $out/Cargo.lock
+#     '';
+#     package = "my-crate";
 #   };
 #   Invoke: nix build .#checks.x86_64-linux.kani --max-jobs 0
 {
@@ -42,16 +54,12 @@
     kaniVersion = "0.67.0";
     kaniDate    = "2025-11-21";   # nightly rustc 1.93.0-nightly
 
-    # sha256 of kani-0.67.0-x86_64-unknown-linux-gnu.tar.gz (FOD)
+    # sha256 of kani-0.67.0-x86_64-unknown-linux-gnu.tar.gz (fetchurl FOD)
     kaniBundleHash = "sha256-O196/TtRYD7nINt7wbxP5GtaT1022q2ZOcS0xli1GsA=";
 
     # narHash of https://static.rust-lang.org/dist/2025-11-21/channel-rust-nightly.toml
+    # Used by fenix to pin the nightly manifest (= pin rustc 1.93.0-nightly / 53732d5e0).
     fenixNightlySha256 = "sha256-P39FCgpfDT04989+ZTNEdM/k/AE869JKSB4qjatYTSs=";
-
-    # narHash of kani-0.67.0 GitHub tag tarball (--unpack)
-    kaniRepoHash = "sha256-XsBqBCJpOKuedn0Q/m/tLkO+e9F/jx7lpqlqhxmzTX8=";
-
-    # no cargoHash needed: we use cargoLock.lockFile pointing to the source
 
     # -----------------------------------------------------------------------
     # Per-system (only x86_64-linux is realistic for CBMC)
@@ -60,6 +68,11 @@
     forAllSystems = f: nixpkgs.lib.genAttrs supportedSystems f;
     pkgsFor = system: import nixpkgs { inherit system; };
 
+    # kani-bundle: kani 0.67.0 prebuilt release tarball unpacked + ELF-patched.
+    # Contains: bin/{kani-driver,kani-compiler,cbmc,goto-*,kissat,kani-cov},
+    #           lib/ (kani rlibs), library/ (kani_macros/std sources).
+    # autoPatchelfHook patches ELF interpreters so binaries run on NixOS.
+    # The dangling `toolchain` symlink is removed; we wire it in mkKaniCheck.
     mkKaniBundleFor = system:
     let pkgs = pkgsFor system; in
     pkgs.stdenv.mkDerivation {
@@ -71,10 +84,11 @@
       };
       nativeBuildInputs = [ pkgs.autoPatchelfHook ];
       buildInputs = [
-        pkgs.stdenv.cc.cc.lib  # libstdc++, libgcc_s
+        pkgs.stdenv.cc.cc.lib  # libstdc++, libgcc_s for cbmc/goto-*
         pkgs.zlib
         pkgs.openssl
       ];
+      # Ignore missing deps that cbmc/kissat don't actually need at runtime
       autoPatchelfIgnoreMissingDeps = [ "*" ];
       dontConfigure = true;
       dontBuild     = true;
@@ -89,11 +103,15 @@
         for f in rustc-version rust-toolchain-version license-notes.txt scripts; do
           [ -e "kani-${kaniVersion}/$f" ] && cp -rL "kani-${kaniVersion}/$f" "$out/$f" || true
         done
+        # Remove dangling toolchain symlink; wired in mkKaniCheck
         rm -f $out/toolchain
       '';
       dontCheckForBrokenSymlinks = true;
     };
 
+    # Fenix nightly-2025-11-21 toolchain.
+    # Provides: rustc, cargo, rust-src, rustc-dev (librustc_driver.so), llvm-tools-preview.
+    # Must match the nightly kani-compiler was compiled against.
     mkKaniToolchainFor = system:
     let pkgs = pkgsFor system; in
     (fenix.packages.${system}.toolchainOf {
@@ -108,56 +126,46 @@
       "llvm-tools-preview"
     ];
 
-    # cargo-kani: the thin orchestrator (kani-verifier crate at the kani repo root).
-    # Builds only cargo-kani and kani binaries; does NOT build kani-compiler or CBMC.
-    mkCargoKaniFor = system:
-    let
-      pkgs       = pkgsFor system;
-      kaniSrc    = pkgs.fetchFromGitHub {
-        owner = "model-checking";
-        repo  = "kani";
-        rev   = "kani-${kaniVersion}";
-        hash  = kaniRepoHash;
-      };
-    in
-    pkgs.rustPlatform.buildRustPackage {
-      pname   = "cargo-kani";
-      version = kaniVersion;
-      src     = kaniSrc;
-      # Build only the thin orchestrator (kani-verifier), not kani-compiler or CBMC.
-      # cargoLock.lockFile avoids needing a cargoHash (points at the Cargo.lock in the FOD).
-      cargoBuildFlags    = [ "-p" "kani-verifier" ];
-      cargoLock = {
-        lockFile             = "${kaniSrc}/Cargo.lock";
-        allowBuiltinFetchGit = true;
-      };
-      doCheck            = false;
-      meta.description   = "cargo-kani orchestrator for Kani ${kaniVersion}";
-    };
-
   in
   {
     # -----------------------------------------------------------------------
     # lib.mkKaniCheck — the public interface both consumers call
     # -----------------------------------------------------------------------
+    #
+    # Parameters:
+    #   pkgs       — nixpkgs instance for the build system
+    #   src        — source tree; MUST contain only the target crate and a
+    #                minimal workspace Cargo.toml listing only that member,
+    #                plus Cargo.lock. See comment at the top of this file.
+    #   package    — cargo package name to verify (passed as `cargo kani -p`)
+    #   kaniArgs   — additional cargo kani flags (default: --output-format terse)
+    #
+    # The derivation:
+    #   1. Vendors all Cargo deps via cargoSetupHook (from src/Cargo.lock).
+    #   2. Populates KANI_HOME/$kaniVersion from the patched bundle store path.
+    #   3. Links the fenix nightly toolchain into KANI_HOME so kani-compiler
+    #      can find librustc_driver.so via its $ORIGIN/../toolchain/lib RPATH.
+    #   4. Exposes kani-driver as cargo-kani on PATH (thin wrapper not needed).
+    #   5. Runs cargo kani -p <package> offline.
     lib.mkKaniCheck = { pkgs, src, package, kaniArgs ? "--output-format terse" }:
     let
       system        = pkgs.stdenv.hostPlatform.system;
       kani-bundle   = mkKaniBundleFor system;
       kaniToolchain = mkKaniToolchainFor system;
-      cargo-kani    = mkCargoKaniFor system;
       toolchainName = "nightly-${kaniDate}-x86_64-unknown-linux-gnu";
     in
-    pkgs.stdenv.mkDerivation {
+    pkgs.rustPlatform.buildRustPackage {
       pname   = "kani-check-${package}";
       version = kaniVersion;
 
       inherit src;
 
+      # cargoLock: vendor deps from src/Cargo.lock (no network needed in sandbox)
+      cargoLock.lockFile = "${src}/Cargo.lock";
+
       nativeBuildInputs = [
         pkgs.rustup
         kaniToolchain
-        cargo-kani
         pkgs.gcc        # CBMC needs a C/C++ compiler on PATH
       ];
       buildInputs = [
@@ -168,8 +176,8 @@
       LD_LIBRARY_PATH = "${pkgs.lib.getLib pkgs.openssl}/lib:${pkgs.stdenv.cc.cc.lib}/lib";
       CARGO_NET_OFFLINE = "true";
 
-      dontConfigure = true;
-      dontBuild     = true;
+      dontBuild  = true;
+      doCheck    = true;
 
       checkPhase = ''
         runHook preCheck
@@ -177,13 +185,14 @@
         export HOME=$TMPDIR/home
         mkdir -p $HOME
 
-        # Pre-populate KANI_HOME so cargo-kani skips its network-based setup
+        # Pre-populate KANI_HOME so kani-driver skips its network-based setup step
         export KANI_HOME=$TMPDIR/kani-home
         mkdir -p $KANI_HOME/kani-${kaniVersion}
         cp -rL ${kani-bundle}/. $KANI_HOME/kani-${kaniVersion}/
         chmod -R u+w $KANI_HOME
 
-        # Wire the toolchain so kani-driver finds kani-compiler
+        # Wire the toolchain symlink so kani-compiler finds librustc_driver.so
+        # via its RPATH $ORIGIN/../toolchain/lib
         export RUSTUP_HOME=$TMPDIR/rustup
         export CARGO_HOME=$TMPDIR/cargo-home
         mkdir -p $RUSTUP_HOME/toolchains $CARGO_HOME
@@ -193,14 +202,16 @@
 
         ln -sfn ${kaniToolchain} $KANI_HOME/kani-${kaniVersion}/toolchain
 
-        # Bundle binaries (cbmc, goto-*, kani-driver, kissat) + cargo-kani on PATH
-        export PATH=${kani-bundle}/bin:${kaniToolchain}/bin:${cargo-kani}/bin:$PATH
+        # Expose kani-driver as cargo-kani (cargo finds cargo-<subcmd> on PATH).
+        # kani-bundle/bin also has cbmc, goto-*, kani-compiler, kissat.
+        mkdir -p $TMPDIR/kani-wrap
+        ln -s ${kani-bundle}/bin/kani-driver $TMPDIR/kani-wrap/cargo-kani
+        export PATH=$TMPDIR/kani-wrap:${kani-bundle}/bin:${kaniToolchain}/bin:$PATH
 
         cargo kani -p ${package} ${kaniArgs}
 
         runHook postCheck
       '';
-      doCheck = true;
 
       installPhase = ''
         mkdir -p $out
@@ -211,12 +222,11 @@
     };
 
     # -----------------------------------------------------------------------
-    # packages — expose bundle, toolchain, and cargo-kani for debugging
+    # packages — expose bundle and toolchain for debugging
     # -----------------------------------------------------------------------
     packages = forAllSystems (system: {
       kani-bundle    = mkKaniBundleFor system;
       kani-toolchain = mkKaniToolchainFor system;
-      cargo-kani     = mkCargoKaniFor system;
       default        = mkKaniBundleFor system;
     });
   };
