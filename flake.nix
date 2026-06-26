@@ -152,6 +152,11 @@
       system        = pkgs.stdenv.hostPlatform.system;
       kani-bundle   = mkKaniBundleFor system;
       kaniToolchain = mkKaniToolchainFor system;
+      # kani-driver reads this exact toolchain name from the bundle's
+      # rust-toolchain-version file and resolves cargo/rustc through it, so it
+      # must match. `rustup toolchain link` rejects this name (it parses as a
+      # distributable spec), so we place the toolchain symlink under
+      # RUSTUP_HOME/toolchains directly, bypassing that validation.
       toolchainName = "nightly-${kaniDate}-x86_64-unknown-linux-gnu";
     in
     pkgs.rustPlatform.buildRustPackage {
@@ -197,16 +202,28 @@
         export CARGO_HOME=$TMPDIR/cargo-home
         mkdir -p $RUSTUP_HOME/toolchains $CARGO_HOME
 
-        rustup toolchain link "${toolchainName}" ${kaniToolchain}
-        rustup default "${toolchainName}"
+        # Link the toolchain under the exact name kani-driver expects, without
+        # `rustup toolchain link` (which rejects this name). Set it as the active
+        # toolchain via RUSTUP_TOOLCHAIN so cargo/rustc resolve through it.
+        ln -sfn ${kaniToolchain} "$RUSTUP_HOME/toolchains/${toolchainName}"
+        export RUSTUP_TOOLCHAIN="${toolchainName}"
 
         ln -sfn ${kaniToolchain} $KANI_HOME/kani-${kaniVersion}/toolchain
 
         # Expose kani-driver as cargo-kani (cargo finds cargo-<subcmd> on PATH).
-        # kani-bundle/bin also has cbmc, goto-*, kani-compiler, kissat.
+        # CRITICAL: point at the KANI_HOME copy, not the bundle store path.
+        # kani-driver (Release mode) derives its cargo as
+        # <kani_dir>/toolchain/bin/cargo from its own resolved binary location
+        # (current_exe follows symlinks), so it must resolve inside KANI_HOME
+        # where the `toolchain` symlink exists — the bundle's was removed.
         mkdir -p $TMPDIR/kani-wrap
-        ln -s ${kani-bundle}/bin/kani-driver $TMPDIR/kani-wrap/cargo-kani
-        export PATH=$TMPDIR/kani-wrap:${kani-bundle}/bin:${kaniToolchain}/bin:$PATH
+        ln -s $KANI_HOME/kani-${kaniVersion}/bin/kani-driver $TMPDIR/kani-wrap/cargo-kani
+        export PATH=$TMPDIR/kani-wrap:$KANI_HOME/kani-${kaniVersion}/bin:${kaniToolchain}/bin:$PATH
+
+        # kani-compiler links librustc_driver-*.so via an $ORIGIN/../toolchain/lib
+        # RUNPATH, but autoPatchelfHook rewrote that RUNPATH in the bundle. Put the
+        # toolchain lib on LD_LIBRARY_PATH so the loader finds it at runtime.
+        export LD_LIBRARY_PATH=${kaniToolchain}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 
         cargo kani -p ${package} ${kaniArgs}
 
@@ -228,6 +245,23 @@
       kani-bundle    = mkKaniBundleFor system;
       kani-toolchain = mkKaniToolchainFor system;
       default        = mkKaniBundleFor system;
+    });
+
+    # -----------------------------------------------------------------------
+    # checks.selftest — proves mkKaniCheck drives cargo kani end-to-end
+    # against the tiny ./selftest crate (a #[kani::proof] over all u8 inputs).
+    # On-demand / heavy: `nix build .#checks.x86_64-linux.selftest`.
+    # -----------------------------------------------------------------------
+    checks = forAllSystems (system:
+    let pkgs = pkgsFor system; in {
+      selftest = self.lib.mkKaniCheck {
+        inherit pkgs;
+        src = pkgs.runCommand "kani-selftest-src" {} ''
+          mkdir -p $out
+          cp -r ${self}/selftest/. $out/
+        '';
+        package = "kani-selftest";
+      };
     });
   };
 }
