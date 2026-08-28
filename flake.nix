@@ -11,13 +11,12 @@
 #   packages.<system>.kani-bundle    — patched kani 0.67.0 binaries (cbmc etc.)
 #   packages.<system>.kani-toolchain — fenix nightly-2025-11-21 toolchain
 #
-# Consumers add this as a path input:
-#   kani-nix.url = "path:/home/jonas/workspace/kani-nix";
-# NOTE: replace with a git remote for CI or other machines.
+# Consumers add this as an input:
+#   kani-nix.url = "github:jemilsson/kani-nix";
 #
 # Consumer pattern (ON-DEMAND; heavy — not in default nix flake check):
 #
-#   kani-nix.url = "path:/home/jonas/workspace/kani-nix";
+#   kani-nix.url = "github:jemilsson/kani-nix";
 #
 #   checks.x86_64-linux.kani = kani-nix.lib.mkKaniCheck {
 #     inherit pkgs;
